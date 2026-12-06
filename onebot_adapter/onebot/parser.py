@@ -661,6 +661,29 @@ def _trigger_settings(
     )
 
 
+_LINK_KEYWORD_SUFFIXES = (
+    ".com", ".cn", ".tv", ".net", ".org", ".cc", ".me", ".link", ".video", ".io", ".xyz",
+)
+
+
+def _is_link_keyword(keyword: str) -> bool:
+    """True for link-shaped trigger keywords (douyin.com, b23.tv, magnet: …).
+
+    Share text from 抖音/B站 puts the domain mid-sentence, and 磁力链 usually
+    rides inside a sentence too, so these must match anywhere even when
+    ``keyword_first_only`` is on; ordinary 关键词 keep the start-of-text rule
+    to avoid 满群误触发.
+    """
+    kw = keyword.strip().lower()
+    if not kw or " " in kw:
+        return False
+    if kw.startswith(("magnet:", "ed2k:", "thunder://", "http://", "https://")):
+        return True
+    if "/" in kw:
+        return False
+    return kw.endswith(_LINK_KEYWORD_SUFFIXES) and "." in kw
+
+
 def _passes_group_trigger(
     raw_segments: list[dict],
     self_id: str,
@@ -676,8 +699,14 @@ def _passes_group_trigger(
         checks.append(mention_matches)
     if keywords:
         plain_text = seg.extract_text(raw_segments)
-        keyword_matches = any(plain_text.startswith(keyword) for keyword in keywords) if keyword_first \
-            else any(keyword in plain_text for keyword in keywords)
+        if keyword_first:
+            keyword_matches = any(
+                (keyword in plain_text) if _is_link_keyword(keyword)
+                else plain_text.startswith(keyword)
+                for keyword in keywords
+            )
+        else:
+            keyword_matches = any(keyword in plain_text for keyword in keywords)
         checks.append(keyword_matches)
     return not checks or any(checks)
 

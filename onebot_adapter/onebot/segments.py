@@ -5,6 +5,42 @@ No I/O, no downloads — just shape extraction so the parser stays readable.
 """
 from __future__ import annotations
 
+import json
+
+
+def json_share_text(data: dict) -> str:
+    """Render a OneBot ``json`` share card (小程序/图文卡片) as text.
+
+    QQ 的「B 站分享卡片」是一条 ``{"type": "json", "data": {"data": "<json>"}}``
+    消息段，真正的链接藏在 ``meta.detail_1.qqdocurl`` 里。不处理的话整条消息在
+    这里就变成空文本，群关键词/@ 触发都匹配不上，消息被静默丢弃。
+    """
+    raw = data.get("data") if isinstance(data, dict) else None
+    if not isinstance(raw, str) or not raw.strip():
+        return ""
+    try:
+        payload = json.loads(raw)
+    except (ValueError, TypeError):
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+    meta = payload.get("meta") or {}
+    detail = meta.get("detail_1") or meta.get("news") or meta.get("music") or {}
+    if not isinstance(detail, dict):
+        detail = {}
+    title = detail.get("title") or detail.get("desc") or payload.get("prompt") or ""
+    url = detail.get("qqdocurl") or ""
+    if not url:
+        candidate = detail.get("url") or ""
+        # 小程序页面地址(m.q.qq.com/...)不是原始链接，宁可不给也别给错的
+        url = "" if "m.q.qq.com" in candidate else candidate
+    parts = []
+    if title:
+        parts.append(f"[分享] {str(title).strip()}")
+    if url:
+        parts.append(str(url).strip())
+    return " ".join(parts)
+
 
 def extract_text(segments: list[dict]) -> str:
     """Concatenate text from text/at/file segments into a plain string."""
@@ -19,6 +55,8 @@ def extract_text(segments: list[dict]) -> str:
         elif t == "file":
             fname = data.get("file") or data.get("name", "文件")
             parts.append(f"[文件: {fname}]")
+        elif t == "json":
+            parts.append(json_share_text(data))
     return "".join(parts).strip()
 
 
@@ -82,6 +120,8 @@ def extract_text_with_placeholders(
                 "index": idx,
             })
             idx += 1
+        elif t == "json":
+            parts.append(json_share_text(data))
     return "".join(parts).strip(), markers
 
 

@@ -195,7 +195,7 @@ class AdapterConfig:
     # allow=允许私聊 / deny=禁止私聊（默认，兼容旧白名单空拒绝） / friends=仅限好友
     dm_policy: str = DM_POLICY_DENY
     dm_whitelist: list[str] = field(default_factory=list)  # 常驻白名单：除 bot 拉黑外始终可私聊
-    dm_blacklist: list[str] = field(default_factory=list)  # 常驻黑名单：无论何种模式都禁止私聊
+    dm_blacklist: list[str] = field(default_factory=list)  # 常驻黑名单：所有群与私聊一律过滤
     dm_reject_reply_enabled: bool = False
     dm_reject_message: str = DEFAULT_DM_REJECT_MESSAGE
 
@@ -309,7 +309,14 @@ class AdapterConfig:
         return GroupConfig(group_id=str(group_id))
 
     def is_group_user_allowed(self, group_id: str, user_id: str) -> bool:
-        """Whether *user_id* may interact in *group_id* (per-group filter)."""
+        """Whether *user_id* may interact in *group_id* (per-group filter).
+
+        The permanent blacklist (``dm_blacklist``) applies everywhere:
+        a listed user is filtered in every group as well as in DMs
+        (si, 2026-11-28).
+        """
+        if str(user_id) in self.dm_blacklist:
+            return False
         gc = self.get_group_config(group_id)
         return gc.is_user_allowed(user_id)
 
@@ -855,7 +862,7 @@ def _inject_comments(d: dict[str, Any]) -> dict[str, Any]:
         "dm_policy": "可选值: allow(允许私聊) | deny(禁止私聊,默认) | friends(仅限好友);"
                      "黑白名单始终生效:黑名单一律禁止,白名单一律允许(无法覆盖bot动态黑名单)",
         "dm_whitelist": "常驻私聊白名单QQ号;无论模式/是否好友均可私聊,但不能覆盖bot动态黑名单",
-        "dm_blacklist": "常驻私聊黑名单QQ号;无论何种模式都禁止私聊",
+        "dm_blacklist": "常驻黑名单QQ号;所有群与私聊一律过滤",
         "dm_reject_reply_enabled": "私聊被拒时是否回复提示;默认关闭(静默丢弃)",
         "dm_reject_message": "私聊被拒回复模板;支持 {reason}。"
                              "禁止私聊/黑名单→禁止私聊,仅限好友非好友→仅限好友",

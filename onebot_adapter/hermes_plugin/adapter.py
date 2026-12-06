@@ -116,6 +116,7 @@ except ImportError:
 
 _QQ_TEXT_LIMIT = 4500
 _RESULT_TIMEOUT = 30.0
+_FORWARD_RESULT_TIMEOUT = 240.0
 _DEFAULT_FILE_UPLOAD_TIMEOUT = 600.0
 _GROUP_UPLOAD_CONFIRMATION_MARGIN = 40.0
 _PRIVATE_UPLOAD_MARGIN = 30.0
@@ -187,6 +188,8 @@ def _result_timeout(
         return file_upload_timeout + _PRIVATE_UPLOAD_MARGIN
     if frame_type == "api_call" and action == "create_flash_task":
         return file_upload_timeout + _PRIVATE_UPLOAD_MARGIN
+    if frame_type == "api_call" and action == "send_forward_msg":
+        return _FORWARD_RESULT_TIMEOUT
     return _RESULT_TIMEOUT
 
 # ── Media caching helpers ────────────────────────────────────────────────

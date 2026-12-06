@@ -10,8 +10,10 @@ WS 帧格式：请求 ``{"action", "params", "echo"}``，响应 ``{"retcode", "d
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
+import re
 import time
 from typing import Any
 from urllib.parse import unquote, urlparse
@@ -32,6 +34,30 @@ _GROUP_UPLOAD_CONFIRM_DELAYS = (0.0, 2.0, 5.0)
 _GROUP_UPLOAD_CONFIRM_QUERY_TIMEOUT = 8.0
 _GROUP_UPLOAD_CONFIRM_HISTORY_COUNT = 100
 _GROUP_UPLOAD_CONFIRM_CLOCK_SKEW = 3.0
+
+
+_FORWARD_CONFIRM_DELAYS = (0.0, 5.0, 15.0, 30.0, 50.0, 70.0)
+_FORWARD_CONFIRM_QUERY_TIMEOUT = 8.0
+_FORWARD_CONFIRM_HISTORY_COUNT = 50
+_FORWARD_CONFIRM_CLOCK_SKEW = 3.0
+
+
+def _is_forward_card_message(msg: dict[str, Any], res_id: str | None) -> bool:
+    """Whether a history message is a forward card (optionally one res_id)."""
+    segments = msg.get("message")
+    if isinstance(segments, list):
+        for seg in segments:
+            if isinstance(seg, dict) and seg.get("type") == "forward":
+                if res_id is None:
+                    return True
+                if str((seg.get("data") or {}).get("id") or "") == res_id:
+                    return True
+    if res_id is not None:
+        try:
+            return res_id in json.dumps(msg, ensure_ascii=False)
+        except Exception:
+            return False
+    return False
 
 
 class UploadOutcomeUnknownError(RuntimeError):
@@ -108,6 +134,23 @@ class OneBotApi:
                     "create_flash_task timed out; the fileset may still be uploading, "
                     "do not retry automatically"
                 ) from exc
+            if action == "send_forward_msg" and timeout is None:
+                confirmed = await self._confirm_forward_send(params, started_wall, None)
+                if confirmed is not None:
+                    logger.warning(
+                        "OneBot API send_forward_msg timed out but was confirmed in group history: %s",
+                        safe_json(confirmed, 500),
+                    )
+                    result = {
+                        "status": "ok",
+                        "retcode": 0,
+                        "data": {
+                            "message_id": confirmed.get("message_id"),
+                            "confirmed_after_timeout": True,
+                        },
+                    }
+                    await self._log_outbound_send(action, params, result)
+                    return result
             logger.warning(
                 "OneBot API %s request failed duration_ms=%.1f: %s",
                 action, (time.monotonic() - started) * 1000, exc,
@@ -126,6 +169,23 @@ class OneBotApi:
         )
         if data.get("retcode", 0) != 0 or data.get("status") == "failed":
             error_message = data.get("msg") or data.get("message") or data.get("wording")
+            if action == "send_forward_msg" and data.get("retcode") == 1200:
+                confirmed = await self._confirm_forward_send(params, started_wall, error_message)
+                if confirmed is not None:
+                    logger.warning(
+                        "OneBot API send_forward_msg returned 1200 but was confirmed in group history: %s",
+                        safe_json(confirmed, 500),
+                    )
+                    result = {
+                        "status": "ok",
+                        "retcode": 0,
+                        "data": {
+                            "message_id": confirmed.get("message_id"),
+                            "confirmed_after_timeout": True,
+                        },
+                    }
+                    await self._log_outbound_send(action, params, result)
+                    return result
             logger.warning(
                 "OneBot API %s error: retcode=%s status=%s msg=%s",
                 action, data.get("retcode"), data.get("status"), error_message,
@@ -209,6 +269,78 @@ class OneBotApi:
             for match in matches:
                 candidates[_upload_candidate_key(match)] = match
         return next(iter(candidates.values())) if len(candidates) == 1 else None
+
+    async def _forward_self_id(self) -> str:
+        cached = getattr(self, "_forward_self_id_cache", None)
+        if cached:
+            return cached
+        uid = ""
+        try:
+            info = await self.get_login_info()
+            uid = str(info.get("user_id") or "")
+        except Exception:
+            uid = ""
+        self._forward_self_id_cache = uid
+        return uid
+
+    async def _confirm_forward_send(
+        self, params: dict[str, Any], started_wall: float, error_message: Any,
+    ) -> dict[str, Any] | None:
+        """Confirm a 1200/timed-out forward send from recent group history.
+
+        A retcode-1200 from send_forward_msg usually means the NTQQ kernel
+        stalled on the ack while the card itself still lands seconds later.
+        Poll the group history for that card; only a single unambiguous
+        candidate counts, mirroring _confirm_group_file_upload.
+        """
+        try:
+            group_id = int(params.get("group_id"))
+        except (TypeError, ValueError):
+            return None
+        res_id: str | None = None
+        if error_message:
+            match = re.search(r"res_id[：:]\s*([A-Za-z0-9+/=_-]{8,})", str(error_message))
+            if match:
+                res_id = match.group(1)
+        self_id = await self._forward_self_id()
+        candidates: dict[str, dict[str, Any]] = {}
+        for delay in _FORWARD_CONFIRM_DELAYS:
+            if delay:
+                await asyncio.sleep(delay)
+            try:
+                response = await self.call(
+                    "get_group_msg_history",
+                    {
+                        "group_id": group_id,
+                        "message_seq": 0,
+                        "count": _FORWARD_CONFIRM_HISTORY_COUNT,
+                    },
+                    timeout=_FORWARD_CONFIRM_QUERY_TIMEOUT,
+                )
+            except Exception as exc:
+                logger.warning("forward send confirmation query failed: %s", exc)
+                continue
+            messages = (response.get("data") or {}).get("messages") or []
+            for msg in messages:
+                if not isinstance(msg, dict):
+                    continue
+                sender = msg.get("sender") or {}
+                sender_id = str(sender.get("user_id") or msg.get("user_id") or "")
+                if self_id and sender_id != self_id:
+                    continue
+                mtime = msg.get("time") or 0
+                if mtime and mtime < started_wall - _FORWARD_CONFIRM_CLOCK_SKEW:
+                    continue
+                if _is_forward_card_message(msg, res_id):
+                    mid = str(msg.get("message_id") or "")
+                    if mid:
+                        candidates[mid] = msg
+            if len(candidates) > 1:
+                return None
+        if len(candidates) == 1:
+            mid = next(iter(candidates))
+            return {"message_id": int(mid) if mid.isdigit() else mid}
+        return None
 
     async def get_login_info(self) -> dict[str, Any]:
         return (await self.call("get_login_info"))["data"]

@@ -25,6 +25,9 @@ logger = logging.getLogger(__name__)
 # ── Runtime bridge to the adapter's WS api_call channel ──────────────────
 
 _adapter: Any = None  # OneBotAdapter instance (set by register_tools)
+
+# Relay-native send actions (vs. raw OneBot api_call actions).
+_RELAY_SEND_ACTIONS = frozenset({"send_text", "send_image", "send_voice", "send_video", "send_document"})
 _api_caller: contextvars.ContextVar[Callable[[str, dict[str, Any]], Any] | None] = contextvars.ContextVar(
     "_onebot_api_caller", default=None,
 )
@@ -34,6 +37,54 @@ def set_adapter(adapter: Any) -> None:
     """Inject the OneBotAdapter instance so tools can call api_call."""
     global _adapter
     _adapter = adapter
+
+
+async def _rpc_fallback(action: str, params: dict[str, Any]) -> Any:
+    """Self-heal path: call the adapter's relay RPC when no in-process handle.
+
+    The gateway can lose the live adapter reference (plugin reload, adapter
+    restart, duplicate module copies) while the relay WS is perfectly healthy.
+    Instead of failing every tool call, open a short-lived ``role=rpc`` socket
+    to the adapter service and run one action on it.
+    """
+    import os
+    import uuid
+
+    import aiohttp  # local import: only needed on the fallback path
+
+    cfg_path = os.path.expanduser("~/.onebot_adapter/config.json")
+    cfg: dict[str, Any] = {}
+    try:
+        with open(cfg_path, encoding="utf-8") as fh:
+            cfg = json.load(fh)
+    except (OSError, ValueError):
+        pass
+    port = cfg.get("hermes_ws_port") or 18810
+    path = cfg.get("hermes_ws_path") or "/hermes"
+    token = cfg.get("hermes_ws_token") or ""
+    url = f"ws://127.0.0.1:{port}{path}?role=rpc&token={token}"
+    req_id = str(uuid.uuid4())
+    if action in _RELAY_SEND_ACTIONS:
+        frame = {"type": "send", "action": action, "req_id": req_id, **params}
+    else:
+        frame = {"type": "api_call", "action": action, "req_id": req_id, "params": params}
+
+    timeout = aiohttp.ClientTimeout(total=60)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.ws_connect(url, heartbeat=30, max_msg_size=64 * 1024 * 1024) as ws:
+            while True:
+                msg = await ws.receive(timeout=15)
+                if msg.type is not aiohttp.WSMsgType.TEXT:
+                    raise RuntimeError(f"adapter rpc closed before {action}: {msg.type}")
+                data = json.loads(msg.data)
+                if data.get("type") == "ready":
+                    await ws.send_json(frame)
+                    continue
+                if data.get("req_id") != req_id:
+                    continue
+                if data.get("success") is not True:
+                    raise RuntimeError(str(data.get("error") or f"{action} failed"))
+                return data.get("data", data)
 
 
 # Per-message context (admin, group_id, user_id) set by _dispatch_event.
@@ -56,10 +107,11 @@ async def _api_call(action: str, **params: Any) -> Any:
     return data on success and raise on any transport/API failure.
     """
     caller = _api_caller.get()
-    if caller is None and _adapter is None:
-        raise RuntimeError("OneBot adapter not initialized")
     # Convert kwargs to a params dict, dropping None values
     clean = {k: v for k, v in params.items() if v is not None}
+    if caller is None and _adapter is None:
+        # In-process handle missing but the relay may still be alive — heal it.
+        return await _rpc_fallback(action, clean)
     try:
         if caller is not None:
             return await caller(action, clean)
