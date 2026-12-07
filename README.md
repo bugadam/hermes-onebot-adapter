@@ -1,6 +1,19 @@
 ![:name](https://count.getloli.com/@hermes-onebot-adapter?name=hermes-onebot-adapter&theme=original-new&padding=7&offset=0&align=top&scale=1&pixelated=1&darkmode=auto)
 # Hermes OneBot Adapter
 
+## About this fork
+
+This fork carries production changes from running the adapter for a long-lived QQ group agent. Changes so far (6 files, +270/-7):
+
+- Confirm merged-forward sends by polling group history after ack timeouts / retcode 1200, instead of reporting false failures
+- RPC fallback for tool calls
+- Link-keyword detection in incoming messages
+- JSON share-card text extraction
+
+Upstream: DNAlec/hermes-onebot-adapter (MIT, license preserved).
+
+
+
 OneBot 11 适配器服务 + Hermes 插件，经独立服务对接 NapCat / go-cqhttp 等 OneBot 11 实现（目前仅在 NapCat 下测试过）。
 
 ## 架构
